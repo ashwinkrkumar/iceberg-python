@@ -4604,6 +4604,45 @@ def test_scan_prunes_uuid_files_by_bounds(catalog: InMemoryCatalog) -> None:
         assert len(list(table.scan(row_filter=row_filter).plan_files())) == expected_files, row_filter
 
 
+def test_scan_filters_rows_on_uuid_column(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(id=2, name="uuid", field_type=UUIDType(), required=False),
+    )
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_uuid_row_filter", schema=schema)
+    first, second, third = uuid.UUID(int=1), uuid.UUID(int=2), uuid.UUID(int=3)
+    table.append(
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3, 4], type=pa.int64()),
+                "uuid": pa.array([first.bytes, second.bytes, third.bytes, None], type=pa.uuid()),
+            }
+        )
+    )
+
+    # The data file holds the column as arrow.uuid, which PyArrow cannot compare, so the rows are filtered on its storage type.
+    # The negated cases leave out the row with the null uuid, so they do not depend on how a null compares.
+    for row_filter, expected in [
+        (f"uuid = '{first}'", [1]),
+        (f"uuid > '{first}'", [2, 3]),
+        (f"uuid <= '{second}'", [1, 2]),
+        (f"uuid in ('{first}', '{third}')", [1, 3]),
+        (f"uuid != '{first}' and id < 4", [2, 3]),
+        (f"uuid not in ('{first}', '{third}') and id < 4", [2]),
+        ("uuid is null", [4]),
+        ("uuid is not null", [1, 2, 3]),
+    ]:
+        for selected_fields in (("*",), ("id",)):
+            result = table.scan(row_filter=row_filter, selected_fields=selected_fields).to_arrow()
+            assert sorted(result["id"].to_pylist()) == expected, (row_filter, selected_fields)
+
+    # The column is still read as uuid
+    result = table.scan(row_filter=f"uuid = '{second}'").to_arrow()
+    assert result.schema.field("uuid").type == pa.uuid()
+    assert result["uuid"].to_pylist() == [second]
+
+
 def test_append_view_types_to_partitioned_table(catalog: InMemoryCatalog) -> None:
     schema = Schema(
         NestedField(id=1, name="id", field_type=LongType(), required=False),

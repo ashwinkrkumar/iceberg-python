@@ -1920,6 +1920,26 @@ def _task_to_record_batches(
             physical_schema, name_mapping, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
 
+        # PyArrow has no comparison kernels for extension types such as arrow.uuid, and it prunes row groups by comparing
+        # the statistics of a filtered column in the type the file stores, whatever type the scan reads the column as.
+        # So read the top-level uuid columns of the row filter in their storage type and filter the rows after the read.
+        filter_field_ids = extract_field_ids(bound_row_filter)
+        uuid_filter_indices = [
+            physical_schema.get_field_index(field.name)
+            for field in file_schema.fields
+            if field.field_id in filter_field_ids and isinstance(field.field_type, UUIDType)
+        ]
+        if uuid_filter_indices:
+            for index in uuid_filter_indices:
+                uuid_field = physical_schema.field(index)
+                physical_schema = physical_schema.set(index, uuid_field.with_type(uuid_field.type.storage_type))
+            file_schema = pyarrow_to_schema(
+                physical_schema,
+                name_mapping,
+                downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
+                format_version=format_version,
+            )
+
         # Apply column projection rules: https://iceberg.apache.org/spec/#column-projection
         projected_missing_fields = _get_column_projection_values(
             task.file, projected_field_ids, table_schema, partition_spec, file_schema.field_ids
@@ -1942,7 +1962,7 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None
+        filter_after_read = bool(positional_deletes) or row_id_index is not None or bool(uuid_filter_indices)
         last_updated_index = next(
             (
                 index
@@ -1956,7 +1976,8 @@ def _task_to_record_batches(
             fragment=fragment,
             schema=physical_schema,
             # This will push down the query to Arrow.
-            # But in case there are positional deletes or row IDs, rows must be counted before filtering
+            # But in case there are positional deletes or row IDs, rows must be counted before filtering,
+            # and a filter on a uuid column cannot be pushed down
             filter=pyarrow_filter if not filter_after_read else None,
             columns=[col.name for col in file_project_schema.columns],
         )
